@@ -1,55 +1,23 @@
-<p align="center">
-  <h1 align="center">TraceAI</h1>
-  <p align="center">
-    Debug your AI workflows like code.
-  </p>
-  <p align="center">
-    <a href="#">Docs</a> •
-    <a href="#">Quickstart</a> •
-    <a href="#">Examples</a>
-  </p>
-</p>
+# TraceAI
 
-<p align="center">
-  <img src="https://img.shields.io/badge/go-1.20+-blue.svg" />
-  <img src="https://img.shields.io/badge/license-MIT-green.svg" />
-  <img src="https://img.shields.io/badge/status-MVP-orange.svg" />
-</p>
+Debug your AI workflows like code.
 
----
+TraceAI is a lightweight Go SDK for tracing and debugging AI workflows. It lets you start traces, log step-level events, and send them asynchronously to a backend ingest endpoint.
 
-## 🚀 What is TraceAI?
+## Install
 
-TraceAI is a lightweight Go SDK for **tracing and debugging AI workflows**.
+```bash
+go get github.com/traceaihq/traceai-go
+```
 
-See every step:
-- prompts  
-- outputs  
-- latency  
-- cost  
-
-All in one place.
-
----
-
-## ⚡ Why developers use TraceAI
-
-- 🐛 Debug bad AI outputs fast  
-- 🔍 Understand multi-step workflows  
-- 💸 Track LLM costs per request  
-- ⚡ Works with any stack (no lock-in)  
-
-> Stop guessing why your AI behaves weirdly.
-
----
-
-## 👀 Example (this is all you need)
+## Quickstart
 
 ```go
 package main
 
 import (
 	"context"
+	"log"
 	"time"
 
 	"github.com/traceaihq/traceai-go"
@@ -57,74 +25,130 @@ import (
 
 func main() {
 	client := traceai.NewClient(traceai.Config{
-		BaseURL: "http://localhost:8080",
-		APIKey:  "your-api-key",
+		BaseURL:       "http://localhost:8080",
+		APIKey:        "your-api-key",
+		HTTPTimeout:   5 * time.Second,
+		BatchSize:     10,
+		FlushInterval: time.Second,
+		QueueSize:     100,
 	})
-	defer client.Close(context.Background())
+	defer func() {
+		if err := client.Close(context.Background()); err != nil {
+			log.Printf("close client: %v", err)
+		}
+	}()
 
 	ctx := context.Background()
 
 	ctx, trace := traceai.StartTrace(ctx, client, traceai.StartTraceOptions{
 		WorkflowName: "summarize_ticket",
+		UserID:       "user_123",
+		Metadata: map[string]string{
+			"env": "dev",
+		},
 	})
 
-	start := time.Now()
-
 	trace.LogStep(traceai.StepOptions{
-		StepName: "llm_call",
+		StepName: "prepare_prompt",
 		Input:    "Summarize this support ticket",
-		Output:   "• Login issue\n• Mobile only",
-		Model:    "gpt-4.1-mini",
-		Latency:  time.Since(start),
-		CostUSD:  0.002,
+		Output:   "Prompt prepared",
 		Success:  true,
 	})
 
+	result, err := trace.CaptureStep("llm_call", func() (string, error) {
+		time.Sleep(120 * time.Millisecond)
+		return "• Login issue\n• Mobile only", nil
+	}, traceai.StepOptions{
+		Input:   "Summarize this support ticket",
+		Model:   "gpt-4.1-mini",
+		CostUSD: 0.002,
+	})
+	if err != nil {
+		trace.End(false, err.Error())
+		return
+	}
+
+	trace.LogStep(traceai.StepOptions{
+		StepName: "store_result",
+		Input:    result,
+		Output:   "Stored summary",
+		Success:  true,
+	})
+
+	_ = ctx
 	trace.End(true, "")
 }
 ```
 
----
+## API
 
-## ⚡ Install
-
-```bash
-go get github.com/traceaihq/traceai-go
-```
-
----
-
-## 🧠 How it works
-
-```
-User Request
-   ↓
-[ Step 1: Prompt ]
-   ↓
-[ Step 2: LLM Call ]
-   ↓
-[ Step 3: Tool Call ]
-   ↓
-TraceAI logs everything
-```
-
----
-
-## 🧩 Features
-
-- 🔍 Trace every workflow execution  
-- 🧠 Step-level logging (input/output/model)  
-- 💸 Cost tracking  
-- ⏱️ Latency measurement  
-- 🔁 Replay-ready traces  
-- ⚡ Async + non-blocking  
-
----
-
-## 🔁 Cleaner instrumentation
+### Client
 
 ```go
-result, err := trace.CaptureStep("generate_summary", func() (string, error) {
+client := traceai.NewClient(traceai.Config{
+	BaseURL:       "http://localhost:8080",
+	APIKey:        "your-api-key",
+	HTTPTimeout:   5 * time.Second,
+	BatchSize:     10,
+	FlushInterval: time.Second,
+	QueueSize:     100,
+})
+```
+
+`Config` supports:
+
+- `BaseURL string`
+- `APIKey string`
+- `HTTPTimeout time.Duration`
+- `BatchSize int`
+- `FlushInterval time.Duration`
+- `QueueSize int`
+
+Close the client to flush any buffered events:
+
+```go
+err := client.Close(context.Background())
+```
+
+### Trace lifecycle
+
+```go
+ctx, trace := traceai.StartTrace(ctx, client, traceai.StartTraceOptions{
+	WorkflowName: "summarize_ticket",
+	UserID:       "user_123",
+})
+```
+
+Fetch a trace from context:
+
+```go
+trace, ok := traceai.FromContext(ctx)
+```
+
+Log a step:
+
+```go
+trace.LogStep(traceai.StepOptions{
+	StepName: "llm_call",
+	Input:    "Summarize this support ticket",
+	Output:   "• Login issue\n• Mobile only",
+	Model:    "gpt-4.1-mini",
+	Latency:  120 * time.Millisecond,
+	CostUSD:  0.002,
+	Success:  true,
+})
+```
+
+End the trace:
+
+```go
+trace.End(true, "")
+```
+
+Optional helper:
+
+```go
+result, err := trace.CaptureStep("llm_call", func() (string, error) {
 	return callLLM(prompt)
 }, traceai.StepOptions{
 	Input:   prompt,
@@ -133,76 +157,42 @@ result, err := trace.CaptureStep("generate_summary", func() (string, error) {
 })
 ```
 
----
+## Event delivery
 
-## ⚙️ Configuration
+TraceAI batches events asynchronously and sends them to:
 
-```go
-client := traceai.NewClient(traceai.Config{
-	BaseURL: "http://localhost:8080",
-	APIKey:  "your-api-key",
-})
-```
-
----
-
-## 📡 Backend (required)
-
-TraceAI sends events to:
-
-```
+```text
 POST /ingest
 ```
 
-You store and visualize traces however you want.
+The payload shape is:
 
----
+```json
+{
+  "events": [
+    {
+      "type": "trace_started",
+      "trace_id": "abc123",
+      "timestamp": "2026-03-19T18:00:00Z",
+      "payload": {
+        "workflow_name": "summarize_ticket",
+        "user_id": "user_123",
+        "metadata": {
+          "env": "dev"
+        }
+      }
+    }
+  ]
+}
+```
 
-## 🧭 Philosophy
+Current MVP tradeoffs:
 
-TraceAI is:
+- In-memory queue only
+- No retries
+- No automatic cost calculation
+- Events are dropped when the queue is full
 
-- Minimal  
-- Fast  
-- Framework-agnostic  
-- Built for real production debugging  
-
-Not another abstraction layer.
-
----
-
-## ⚠️ MVP Status
-
-This is an early version. Expect:
-
-- No retries yet  
-- In-memory queue only  
-- No auto cost calculation  
-
----
-
-## 🛣️ Roadmap
-
-- Retry + durable queue  
-- OpenAI / Anthropic wrappers  
-- HTTP middleware  
-- Prompt versioning  
-- Full trace UI  
-
----
-
-## ⭐ Support the project
-
-If this helps you, give it a star ⭐
-
----
-
-## 🤝 Contributing
-
-PRs welcome. Keep it simple and idiomatic.
-
----
-
-## 📄 License
+## License
 
 MIT
