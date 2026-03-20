@@ -10,114 +10,136 @@ import (
 
 type traceContextKey struct{}
 
-// Trace represents a single workflow execution.
 type Trace struct {
-	client *Client
-	id     string
+	client       *Client
+	traceID      string
+	workflowName string
+	userID       string
+	metadata     map[string]string
+
+	startedAt time.Time
 
 	mu        sync.Mutex
-	ended     bool
-	steps     int
+	sequence  int
 	totalCost float64
+	ended     bool
 }
 
-// StartTrace creates a trace, stores it in the returned context, and emits a trace_started event.
+type StartTraceOptions struct {
+	WorkflowName string
+	UserID       string
+	Metadata     map[string]string
+}
+
+type StepOptions struct {
+	StepName string
+	Input    string
+	Output   string
+	Model    string
+	ToolName string
+	Latency  time.Duration
+	CostUSD  float64
+	Success  bool
+	Error    string
+	Metadata map[string]string
+}
+
 func StartTrace(ctx context.Context, client *Client, opts StartTraceOptions) (context.Context, *Trace) {
-	trace := &Trace{
-		client: client,
-		id:     newTraceID(),
+	t := &Trace{
+		client:       client,
+		traceID:      newTraceID(),
+		workflowName: opts.WorkflowName,
+		userID:       opts.UserID,
+		metadata:     opts.Metadata,
+		startedAt:    time.Now().UTC(),
 	}
 
-	trace.emit(event{
-		Type:      eventTypeTraceStarted,
-		TraceID:   trace.id,
-		Timestamp: time.Now().UTC(),
-		Payload: traceStartedPayload{
+	client.enqueue(Event{
+		Type:      EventTraceStarted,
+		TraceID:   t.traceID,
+		Timestamp: t.startedAt,
+		Payload: TraceStartedPayload{
 			WorkflowName: opts.WorkflowName,
 			UserID:       opts.UserID,
 			Metadata:     opts.Metadata,
 		},
 	})
 
-	return context.WithValue(ctx, traceContextKey{}, trace), trace
+	ctx = context.WithValue(ctx, traceContextKey{}, t)
+	return ctx, t
 }
 
-// FromContext extracts a trace from context.
 func FromContext(ctx context.Context) (*Trace, bool) {
-	trace, ok := ctx.Value(traceContextKey{}).(*Trace)
-	return trace, ok
+	t, ok := ctx.Value(traceContextKey{}).(*Trace)
+	return t, ok
 }
 
-// LogStep emits a step_logged event. Calls after End are ignored.
+func (t *Trace) ID() string {
+	return t.traceID
+}
+
 func (t *Trace) LogStep(opts StepOptions) {
-	if t == nil {
-		return
-	}
-
 	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	if t.ended {
-		t.mu.Unlock()
 		return
 	}
 
-	t.steps++
-	sequence := t.steps
+	t.sequence++
 	t.totalCost += opts.CostUSD
-	totalCost := t.totalCost
-	t.mu.Unlock()
 
-	t.emit(event{
-		Type:      eventTypeStepLogged,
-		TraceID:   t.id,
+	t.client.enqueue(Event{
+		Type:      EventStepLogged,
+		TraceID:   t.traceID,
 		Timestamp: time.Now().UTC(),
-		Payload: stepLoggedPayload{
+		Payload: StepPayload{
 			StepName:  opts.StepName,
-			Sequence:  sequence,
 			Input:     opts.Input,
 			Output:    opts.Output,
 			Model:     opts.Model,
+			ToolName:  opts.ToolName,
 			LatencyMS: opts.Latency.Milliseconds(),
 			CostUSD:   opts.CostUSD,
 			Success:   opts.Success,
 			Error:     opts.Error,
 			Metadata:  opts.Metadata,
-			TotalCost: totalCost,
+			Sequence:  t.sequence,
 		},
 	})
 }
 
-// End emits a trace_ended event. Repeated calls are ignored.
 func (t *Trace) End(success bool, errMsg string) {
-	if t == nil {
-		return
-	}
-
 	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	if t.ended {
-		t.mu.Unlock()
 		return
 	}
-
 	t.ended = true
-	totalSteps := t.steps
-	totalCost := t.totalCost
-	t.mu.Unlock()
 
-	t.emit(event{
-		Type:      eventTypeTraceEnded,
-		TraceID:   t.id,
+	duration := time.Since(t.startedAt)
+
+	t.client.enqueue(Event{
+		Type:      EventTraceEnded,
+		TraceID:   t.traceID,
 		Timestamp: time.Now().UTC(),
-		Payload: traceEndedPayload{
-			Success:      success,
-			ErrorMessage: errMsg,
-			TotalSteps:   totalSteps,
-			TotalCostUSD: totalCost,
+		Payload: TraceEndedPayload{
+			DurationMS: duration.Milliseconds(),
+			TotalCost:  t.totalCost,
+			Success:    success,
+			Error:      errMsg,
 		},
 	})
 }
 
-// CaptureStep runs fn, logs the result as a step, and returns fn's output.
-func (t *Trace) CaptureStep(stepName string, fn func() (string, error), opts StepOptions) (string, error) {
+func newTraceID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func (t *Trace) CaptureStep(stepName string, fn func() (output string, err error), opts StepOptions) (string, error) {
 	start := time.Now()
 	output, err := fn()
 
@@ -131,20 +153,4 @@ func (t *Trace) CaptureStep(stepName string, fn func() (string, error), opts Ste
 
 	t.LogStep(opts)
 	return output, err
-}
-
-func (t *Trace) emit(evt event) {
-	if t == nil || t.client == nil {
-		return
-	}
-	t.client.enqueue(evt)
-}
-
-func newTraceID() string {
-	var buf [16]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		now := time.Now().UTC().UnixNano()
-		return hex.EncodeToString([]byte(time.Unix(0, now).Format(time.RFC3339Nano)))
-	}
-	return hex.EncodeToString(buf[:])
 }

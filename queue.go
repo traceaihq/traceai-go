@@ -1,153 +1,123 @@
 package traceai
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
-	"net/http"
-	"strings"
+	"log"
 	"sync"
 	"time"
 )
 
 type eventQueue struct {
-	config        Config
-	httpClient    *http.Client
-	events        chan event
-	closing       chan struct{}
-	closeRequest  chan context.Context
-	done          chan struct{}
-	closeOnce     sync.Once
-	startLoopOnce sync.Once
+	client        *Client
+	batchSize     int
+	flushInterval time.Duration
+
+	ch     chan Event
+	stopCh chan struct{}
+	doneCh chan struct{}
+	wg     sync.WaitGroup
+
+	mu     sync.Mutex
+	buffer []Event
 }
 
-func newEventQueue(config Config, batchSize int, flushInterval time.Duration) *eventQueue {
-	q := &eventQueue{
-		config: config,
-		httpClient: &http.Client{
-			Timeout: config.HTTPTimeout,
-		},
-		events:       make(chan event, config.QueueSize),
-		closing:      make(chan struct{}),
-		closeRequest: make(chan context.Context, 1),
-		done:         make(chan struct{}),
+func newEventQueue(client *Client, batchSize int, flushInterval time.Duration, queueSize int) *eventQueue {
+	return &eventQueue{
+		client:        client,
+		batchSize:     batchSize,
+		flushInterval: flushInterval,
+		ch:            make(chan Event, queueSize),
+		stopCh:        make(chan struct{}),
+		doneCh:        make(chan struct{}),
+		buffer:        make([]Event, 0, batchSize),
 	}
-
-	q.startLoopOnce.Do(func() {
-		go q.run(batchSize, flushInterval)
-	})
-
-	return q
 }
 
-func (q *eventQueue) enqueue(evt event) {
+func (q *eventQueue) start() {
+	q.wg.Add(1)
+	go q.run()
+}
+
+func (q *eventQueue) stop(ctx context.Context) error {
+	close(q.stopCh)
+
+	done := make(chan struct{})
+	go func() {
+		q.wg.Wait()
+		close(done)
+	}()
+
 	select {
-	case <-q.closing:
-		return
-	case <-q.done:
-		return
-	default:
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
+}
 
+func (q *eventQueue) enqueue(evt Event) {
 	select {
-	case q.events <- evt:
+	case q.ch <- evt:
 	default:
-		// Drop when the queue is full to keep instrumentation non-blocking.
+		log.Printf("iowatch: event queue full, dropping event type=%s trace_id=%s", evt.Type, evt.TraceID)
 	}
 }
 
-func (q *eventQueue) close(ctx context.Context) error {
-	var err error
+func (q *eventQueue) run() {
+	defer q.wg.Done()
+	defer close(q.doneCh)
 
-	q.closeOnce.Do(func() {
-		// Mark the queue as closing before handing the worker the caller's
-		// shutdown context so no new events are accepted during the final drain.
-		close(q.closing)
-		q.closeRequest <- ctx
-		select {
-		case <-q.done:
-		case <-ctx.Done():
-			err = ctx.Err()
-		}
-	})
-
-	return err
-}
-
-func (q *eventQueue) run(batchSize int, flushInterval time.Duration) {
-	defer close(q.done)
-
-	ticker := time.NewTicker(flushInterval)
+	ticker := time.NewTicker(q.flushInterval)
 	defer ticker.Stop()
-
-	batch := make([]event, 0, batchSize)
-
-	flush := func(ctx context.Context) {
-		if len(batch) == 0 {
-			return
-		}
-		_ = q.sendBatch(ctx, batch)
-		batch = batch[:0]
-	}
 
 	for {
 		select {
-		case evt := <-q.events:
-			batch = append(batch, evt)
-			if len(batch) >= batchSize {
-				flush(context.Background())
+		case evt := <-q.ch:
+			q.mu.Lock()
+			q.buffer = append(q.buffer, evt)
+			shouldFlush := len(q.buffer) >= q.batchSize
+			q.mu.Unlock()
+
+			if shouldFlush {
+				q.flushWithTimeout()
 			}
+
 		case <-ticker.C:
-			flush(context.Background())
-		case <-q.closing:
-			closeCtx := <-q.closeRequest
-			if closeCtx == nil {
-				closeCtx = context.Background()
-			}
-			drain := true
-			for drain {
+			q.flushWithTimeout()
+
+		case <-q.stopCh:
+			// Drain remaining events before exit.
+			for {
 				select {
-				case evt := <-q.events:
-					batch = append(batch, evt)
+				case evt := <-q.ch:
+					q.mu.Lock()
+					q.buffer = append(q.buffer, evt)
+					q.mu.Unlock()
 				default:
-					drain = false
+					q.flushWithTimeout()
+					return
 				}
 			}
-			flush(closeCtx)
-			return
 		}
 	}
 }
 
-func (q *eventQueue) sendBatch(ctx context.Context, events []event) error {
-	if len(events) == 0 || strings.TrimSpace(q.config.BaseURL) == "" {
-		return nil
+func (q *eventQueue) flushWithTimeout() {
+	q.mu.Lock()
+	if len(q.buffer) == 0 {
+		q.mu.Unlock()
+		return
 	}
 
-	body, err := json.Marshal(ingestRequest{Events: events})
-	if err != nil {
-		return err
-	}
+	events := make([]Event, len(q.buffer))
+	copy(events, q.buffer)
+	q.buffer = q.buffer[:0]
+	q.mu.Unlock()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(q.config.BaseURL, "/")+"/ingest", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if q.config.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+q.config.APIKey)
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 
-	resp, err := q.httpClient.Do(req)
-	if err != nil {
-		return err
+	if err := q.client.sendBatch(ctx, events); err != nil {
+		log.Printf("iowatch: failed to flush events: %v", err)
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return errors.New(resp.Status)
-	}
-
-	return nil
 }

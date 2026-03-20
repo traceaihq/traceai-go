@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"log"
+	"fmt"
 	"time"
 
 	"github.com/traceaihq/traceai-go"
@@ -11,56 +11,55 @@ import (
 func main() {
 	client := traceai.NewClient(traceai.Config{
 		BaseURL:       "http://localhost:8080",
-		APIKey:        "dev-token",
-		HTTPTimeout:   5 * time.Second,
+		APIKey:        "dev-key",
 		BatchSize:     10,
-		FlushInterval: time.Second,
-		QueueSize:     100,
+		FlushInterval: 1 * time.Second,
 	})
-	defer func() {
-		if err := client.Close(context.Background()); err != nil {
-			log.Printf("close client: %v", err)
-		}
-	}()
+	defer client.Close(context.Background())
 
 	ctx := context.Background()
 
 	ctx, trace := traceai.StartTrace(ctx, client, traceai.StartTraceOptions{
-		WorkflowName: "summarize_ticket",
+		WorkflowName: "summarize_support_ticket",
 		UserID:       "user_123",
-		Metadata: map[string]interface{}{
+		Metadata: map[string]string{
 			"env": "dev",
 		},
 	})
 
+	start := time.Now()
+	prompt := "Summarize this support ticket in 3 bullet points."
+	output := "• Login issue\n• Affected mobile only\n• Resolved by password reset"
+
+	time.Sleep(120 * time.Millisecond)
+
 	trace.LogStep(traceai.StepOptions{
-		StepName: "prepare_prompt",
-		Input:    "Summarize the support ticket",
-		Output:   "Prompt prepared",
+		StepName: "llm_summary",
+		Input:    prompt,
+		Output:   output,
+		Model:    "gpt-4.1-mini",
+		Latency:  time.Since(start),
+		CostUSD:  0.0018,
+		Success:  true,
+		Metadata: map[string]string{
+			"provider": "openai",
+		},
+	})
+
+	toolStart := time.Now()
+	time.Sleep(40 * time.Millisecond)
+	trace.LogStep(traceai.StepOptions{
+		StepName: "ticket_lookup",
+		ToolName: "postgres_search",
+		Input:    "ticket_id=abc123",
+		Output:   `{"status":"resolved"}`,
+		Latency:  time.Since(toolStart),
+		CostUSD:  0,
 		Success:  true,
 	})
 
-	result, err := trace.CaptureStep("llm_call", func() (string, error) {
-		time.Sleep(100 * time.Millisecond)
-		return "Customer cannot sign in from mobile devices.", nil
-	}, traceai.StepOptions{
-		Input:   "Summarize the support ticket",
-		Model:   "gpt-4.1-mini",
-		CostUSD: 0.002,
-	})
-	if err != nil {
-		trace.End(false, err.Error())
-		return
-	}
-
-	if traced, ok := traceai.FromContext(ctx); ok {
-		traced.LogStep(traceai.StepOptions{
-			StepName: "store_summary",
-			Input:    result,
-			Output:   "Summary persisted",
-			Success:  true,
-		})
-	}
-
 	trace.End(true, "")
+
+	fmt.Printf("trace sent: %s\n", trace.ID())
+	_ = ctx
 }
