@@ -15,7 +15,8 @@ type eventQueue struct {
 	config        Config
 	httpClient    *http.Client
 	events        chan event
-	shutdown      chan struct{}
+	closing       chan struct{}
+	closeRequest  chan context.Context
 	done          chan struct{}
 	closeOnce     sync.Once
 	startLoopOnce sync.Once
@@ -27,9 +28,10 @@ func newEventQueue(config Config, batchSize int, flushInterval time.Duration) *e
 		httpClient: &http.Client{
 			Timeout: config.HTTPTimeout,
 		},
-		events:   make(chan event, config.QueueSize),
-		shutdown: make(chan struct{}),
-		done:     make(chan struct{}),
+		events:       make(chan event, config.QueueSize),
+		closing:      make(chan struct{}),
+		closeRequest: make(chan context.Context, 1),
+		done:         make(chan struct{}),
 	}
 
 	q.startLoopOnce.Do(func() {
@@ -41,6 +43,8 @@ func newEventQueue(config Config, batchSize int, flushInterval time.Duration) *e
 
 func (q *eventQueue) enqueue(evt event) {
 	select {
+	case <-q.closing:
+		return
 	case <-q.done:
 		return
 	default:
@@ -57,7 +61,10 @@ func (q *eventQueue) close(ctx context.Context) error {
 	var err error
 
 	q.closeOnce.Do(func() {
-		close(q.shutdown)
+		// Mark the queue as closing before handing the worker the caller's
+		// shutdown context so no new events are accepted during the final drain.
+		close(q.closing)
+		q.closeRequest <- ctx
 		select {
 		case <-q.done:
 		case <-ctx.Done():
@@ -93,7 +100,11 @@ func (q *eventQueue) run(batchSize int, flushInterval time.Duration) {
 			}
 		case <-ticker.C:
 			flush(context.Background())
-		case <-q.shutdown:
+		case <-q.closing:
+			closeCtx := <-q.closeRequest
+			if closeCtx == nil {
+				closeCtx = context.Background()
+			}
 			drain := true
 			for drain {
 				select {
@@ -103,7 +114,7 @@ func (q *eventQueue) run(batchSize int, flushInterval time.Duration) {
 					drain = false
 				}
 			}
-			flush(context.Background())
+			flush(closeCtx)
 			return
 		}
 	}

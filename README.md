@@ -43,7 +43,7 @@ func main() {
 	ctx, trace := traceai.StartTrace(ctx, client, traceai.StartTraceOptions{
 		WorkflowName: "summarize_ticket",
 		UserID:       "user_123",
-		Metadata: map[string]string{
+		Metadata: map[string]interface{}{
 			"env": "dev",
 		},
 	})

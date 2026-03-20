@@ -38,7 +38,11 @@ func NewClient(config Config) *Client {
 	return client
 }
 
-// Close flushes buffered events and stops the background queue worker.
+// Close begins client shutdown, stops accepting new events, and flushes any
+// events that were already queued before returning.
+//
+// The provided context bounds the final flush. Events attempted after shutdown
+// begins are ignored.
 func (c *Client) Close(ctx context.Context) error {
 	if c == nil || c.queue == nil {
 		return nil
